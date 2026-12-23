@@ -28,6 +28,7 @@ PODMAN_DESKTOP_APP="/Applications/Podman Desktop.app"
 CLAUDE_APP="/Applications/Claude.app"
 WHATSAPP_APP="/Applications/WhatsApp.app"
 GEMINI_APP="/Applications/Gemini.app"
+GHOSTTY_APP="/Applications/Ghostty.app"
 OMZ_DIR="${ZSH:-$HOME/.oh-my-zsh}"
 ZSH_CUSTOM_DIR="${ZSH_CUSTOM:-$OMZ_DIR/custom}"
 ZSHRC="$HOME/.zshrc"
@@ -1117,6 +1118,10 @@ install_gemini_desktop() {
   install_cask_app "Gemini Desktop" "google-gemini" "Gemini.app" "$GEMINI_APP"
 }
 
+install_ghostty() {
+  install_cask_app "Ghostty" "ghostty" "Ghostty.app" "$GHOSTTY_APP"
+}
+
 # ------------------------------------------------------------------------------
 # GitHub Setup Wizard (Idempotent)
 # ------------------------------------------------------------------------------
@@ -1444,6 +1449,18 @@ collect_update_report() {
     st="outdated"
   fi
   printf "gemini-desktop|Gemini Desktop|%s|%s|%s\n" "$st" "${local_v:--}" "$latest_v" >>"$report_file"
+
+  # 21. Ghostty
+  local_v="$(app_bundle_version "$GHOSTTY_APP")"
+  latest_v="$(cask_version "ghostty" 2>/dev/null || echo "?")"
+  if [[ -z "$local_v" ]]; then
+    st="missing"
+  elif is_up_to_date "$local_v" "$latest_v"; then
+    st="current"
+  else
+    st="outdated"
+  fi
+  printf "ghostty|Ghostty (terminal)|%s|%s|%s\n" "$st" "${local_v:--}" "$latest_v" >>"$report_file"
 }
 
 print_update_report() {
@@ -1503,6 +1520,7 @@ run_component() {
     claude-desktop)      install_claude_desktop ;;
     whatsapp)            install_whatsapp ;;
     gemini-desktop)      install_gemini_desktop ;;
+    ghostty)             install_ghostty ;;
     github-setup)        setup_github ;;
     *)
       ui_warn "Unknown component: $comp"
@@ -1573,7 +1591,7 @@ action_update_all() {
 }
 
 action_install_all() {
-  local components="gum gh oh-my-zsh zsh-autosuggestions zsh-autocomplete zsh-config claude agy vscode vscode-extensions xcode adb podman podman-desktop orca keepingyouawake claude-desktop whatsapp gemini-desktop"
+  local components="gum gh oh-my-zsh zsh-autosuggestions zsh-autocomplete zsh-config claude agy vscode vscode-extensions xcode adb podman podman-desktop orca keepingyouawake claude-desktop whatsapp gemini-desktop ghostty"
   local comp
   for comp in $components; do
     run_component "$comp" 0
@@ -1585,7 +1603,7 @@ action_interactive_select() {
   local choices
   choices="$(gum choose --no-limit --height 24 \
     --header "Select components to install or sync (Space to toggle, Enter to confirm):" \
-    --selected="oh-my-zsh,zsh-autosuggestions,zsh-autocomplete,zsh-config,gh,claude,agy,vscode,vscode-extensions,xcode,adb,podman,podman-desktop,orca,keepingyouawake,claude-desktop,whatsapp,gemini-desktop" \
+    --selected="oh-my-zsh,zsh-autosuggestions,zsh-autocomplete,zsh-config,gh,claude,agy,vscode,vscode-extensions,xcode,adb,podman,podman-desktop,orca,keepingyouawake,claude-desktop,whatsapp,gemini-desktop,ghostty" \
     "oh-my-zsh" \
     "zsh-autosuggestions" \
     "zsh-autocomplete" \
@@ -1604,6 +1622,7 @@ action_interactive_select() {
     "claude-desktop" \
     "whatsapp" \
     "gemini-desktop" \
+    "ghostty" \
     "github-setup" || true)"
 
   if [[ -z "$choices" ]]; then

@@ -35,6 +35,7 @@ Safe to re-run as many times as you want on a fresh or existing Mac (Apple Silic
 - **Claude Desktop** (`Claude.app`)
 - **WhatsApp Desktop** (`WhatsApp.app`)
 - **Gemini Desktop** (`Gemini.app`)
+- **Ghostty** (`Ghostty.app`) — terminal emulator
 
 ## Usage
 
