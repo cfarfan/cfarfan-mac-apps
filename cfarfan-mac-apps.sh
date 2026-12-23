@@ -26,6 +26,9 @@ ORCA_APP="/Applications/Orca.app"
 KYA_APP="/Applications/KeepingYouAwake.app"
 BETTERDISPLAY_APP="/Applications/BetterDisplay.app"
 PODMAN_DESKTOP_APP="/Applications/Podman Desktop.app"
+CLAUDE_APP="/Applications/Claude.app"
+WHATSAPP_APP="/Applications/WhatsApp.app"
+GEMINI_APP="/Applications/Gemini.app"
 OMZ_DIR="${ZSH:-$HOME/.oh-my-zsh}"
 ZSH_CUSTOM_DIR="${ZSH_CUSTOM:-$OMZ_DIR/custom}"
 ZSHRC="$HOME/.zshrc"
@@ -453,6 +456,119 @@ podman_local_version() {
   if command -v podman >/dev/null 2>&1; then
     podman --version 2>/dev/null | awk '{print $3}' || true
   fi
+}
+
+# Homebrew Cask public JSON API helpers (no Homebrew installation required)
+cask_json() {
+  local token="$1"
+  local cache_file="$TMP_DIR/cask_${token}.json"
+  if [[ ! -f "$cache_file" ]]; then
+    curl -fsSL "https://formulae.brew.sh/api/cask/${token}.json" -o "$cache_file" 2>/dev/null || return 1
+  fi
+  printf "%s\n" "$cache_file"
+}
+
+cask_version() {
+  local token="$1"
+  local json_file
+  json_file="$(cask_json "$token")" || return 1
+  python3 -c 'import json, sys; v=str(json.load(open(sys.argv[1])).get("version", "")); print(v.split(",")[0].lstrip("v"))' "$json_file"
+}
+
+cask_url() {
+  local token="$1"
+  local json_file
+  json_file="$(cask_json "$token")" || return 1
+  python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("url", ""))' "$json_file"
+}
+
+cask_sha256() {
+  local token="$1"
+  local json_file
+  json_file="$(cask_json "$token")" || return 1
+  python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("sha256", "no_check"))' "$json_file"
+}
+
+verify_sha256() {
+  local file="$1"
+  local expected="$2"
+  if [[ -z "$expected" || "$expected" == "no_check" ]]; then
+    return 0
+  fi
+  local actual
+  actual="$(shasum -a 256 "$file" | awk '{print $1}')"
+  if [[ "$actual" != "$expected" ]]; then
+    ui_err "SHA-256 mismatch for $(basename "$file") (expected $expected, got $actual)."
+    return 1
+  fi
+}
+
+# Generic idempotent installer for macOS .app distributed via Homebrew Cask JSON (.zip or .dmg)
+install_cask_app() {
+  local title="$1"
+  local token="$2"
+  local app_name="$3"
+  local dest_app="$4"
+
+  ui_header "$title"
+  local local_v latest_v
+  local_v="$(app_bundle_version "$dest_app")"
+  latest_v="$(cask_version "$token" 2>/dev/null || echo "?")"
+
+  # Normalize WhatsApp's "2.27.x.y" plist string against cask "27.x.y"
+  local norm_local="$local_v"
+  if [[ "$token" == "whatsapp" && "$norm_local" == 2.* && "$latest_v" != 2.* ]]; then
+    norm_local="${norm_local#2.}"
+  fi
+
+  if is_up_to_date "$norm_local" "$latest_v"; then
+    ui_skip "$title already up to date (v$local_v)."
+    return 0
+  fi
+
+  local url sha
+  url="$(cask_url "$token")"
+  sha="$(cask_sha256 "$token")"
+  if [[ -z "$url" ]]; then
+    ui_err "Could not resolve download URL for $title."
+    return 1
+  fi
+
+  local is_dmg=0
+  if [[ "$url" == *.dmg* ]]; then
+    is_dmg=1
+  fi
+
+  local dl_file="$TMP_DIR/${token}.download"
+  ui_info "Downloading $title v$latest_v..."
+  curl -fsSL "$url" -o "$dl_file"
+  verify_sha256 "$dl_file" "$sha"
+
+  if [[ "$is_dmg" -eq 1 ]]; then
+    local mount_point="$TMP_DIR/${token}_mount"
+    rm -rf "$mount_point" && mkdir -p "$mount_point"
+    ui_info "Mounting disk image..."
+    hdiutil attach -nobrowse -quiet -mountpoint "$mount_point" "$dl_file"
+    MOUNTED_DMGS="$MOUNTED_DMGS $mount_point"
+    local src_app="$mount_point/$app_name"
+    if [[ ! -d "$src_app" ]]; then
+      src_app="$(find "$mount_point" -maxdepth 2 -name '*.app' -type d | head -n 1)"
+    fi
+    install_app_bundle "$src_app" "$dest_app"
+    hdiutil detach "$mount_point" -quiet 2>/dev/null || diskutil eject "$mount_point" >/dev/null 2>&1 || true
+  else
+    local extract_dir="$TMP_DIR/${token}_extract"
+    rm -rf "$extract_dir" && mkdir -p "$extract_dir"
+    ui_info "Extracting $title..."
+    ditto -xk "$dl_file" "$extract_dir"
+    local src_app="$extract_dir/$app_name"
+    if [[ ! -d "$src_app" ]]; then
+      src_app="$(find "$extract_dir" -maxdepth 2 -name '*.app' -type d | head -n 1)"
+    fi
+    install_app_bundle "$src_app" "$dest_app"
+  fi
+
+  ui_ok "$title installed (v$(app_bundle_version "$dest_app"))."
 }
 
 # ------------------------------------------------------------------------------
@@ -1015,6 +1131,18 @@ install_podman_desktop() {
   ui_ok "Podman Desktop installed (v$(app_bundle_version "$PODMAN_DESKTOP_APP"))."
 }
 
+install_claude_desktop() {
+  install_cask_app "Claude Desktop" "claude" "Claude.app" "$CLAUDE_APP"
+}
+
+install_whatsapp() {
+  install_cask_app "WhatsApp Desktop" "whatsapp" "WhatsApp.app" "$WHATSAPP_APP"
+}
+
+install_gemini_desktop() {
+  install_cask_app "Gemini Desktop" "google-gemini" "Gemini.app" "$GEMINI_APP"
+}
+
 # ------------------------------------------------------------------------------
 # GitHub Setup Wizard (Idempotent)
 # ------------------------------------------------------------------------------
@@ -1314,6 +1442,46 @@ collect_update_report() {
     st="outdated"
   fi
   printf "betterdisplay|BetterDisplay|%s|%s|%s\n" "$st" "${local_v:--}" "$latest_v" >>"$report_file"
+
+  # 19. Claude Desktop
+  local_v="$(app_bundle_version "$CLAUDE_APP")"
+  latest_v="$(cask_version "claude" 2>/dev/null || echo "?")"
+  if [[ -z "$local_v" ]]; then
+    st="missing"
+  elif is_up_to_date "$local_v" "$latest_v"; then
+    st="current"
+  else
+    st="outdated"
+  fi
+  printf "claude-desktop|Claude Desktop|%s|%s|%s\n" "$st" "${local_v:--}" "$latest_v" >>"$report_file"
+
+  # 20. WhatsApp Desktop
+  local_v="$(app_bundle_version "$WHATSAPP_APP")"
+  latest_v="$(cask_version "whatsapp" 2>/dev/null || echo "?")"
+  local wa_norm="$local_v"
+  if [[ "$wa_norm" == 2.* && "$latest_v" != 2.* ]]; then
+    wa_norm="${wa_norm#2.}"
+  fi
+  if [[ -z "$local_v" ]]; then
+    st="missing"
+  elif is_up_to_date "$wa_norm" "$latest_v"; then
+    st="current"
+  else
+    st="outdated"
+  fi
+  printf "whatsapp|WhatsApp Desktop|%s|%s|%s\n" "$st" "${local_v:--}" "$latest_v" >>"$report_file"
+
+  # 21. Gemini Desktop
+  local_v="$(app_bundle_version "$GEMINI_APP")"
+  latest_v="$(cask_version "google-gemini" 2>/dev/null || echo "?")"
+  if [[ -z "$local_v" ]]; then
+    st="missing"
+  elif is_up_to_date "$local_v" "$latest_v"; then
+    st="current"
+  else
+    st="outdated"
+  fi
+  printf "gemini-desktop|Gemini Desktop|%s|%s|%s\n" "$st" "${local_v:--}" "$latest_v" >>"$report_file"
 }
 
 print_update_report() {
@@ -1371,6 +1539,9 @@ run_component() {
     orca)                install_orca ;;
     keepingyouawake)     install_keepingyouawake ;;
     betterdisplay)       install_betterdisplay ;;
+    claude-desktop)      install_claude_desktop ;;
+    whatsapp)            install_whatsapp ;;
+    gemini-desktop)      install_gemini_desktop ;;
     github-setup)        setup_github ;;
     *)
       ui_warn "Unknown component: $comp"
@@ -1441,7 +1612,7 @@ action_update_all() {
 }
 
 action_install_all() {
-  local components="gum gh oh-my-zsh zsh-autosuggestions zsh-autocomplete zsh-config claude agy vscode vscode-extensions xcode adb podman podman-desktop orca keepingyouawake betterdisplay"
+  local components="gum gh oh-my-zsh zsh-autosuggestions zsh-autocomplete zsh-config claude agy vscode vscode-extensions xcode adb podman podman-desktop orca keepingyouawake betterdisplay claude-desktop whatsapp gemini-desktop"
   local comp
   for comp in $components; do
     run_component "$comp" 0
@@ -1451,9 +1622,9 @@ action_install_all() {
 
 action_interactive_select() {
   local choices
-  choices="$(gum choose --no-limit --height 22 \
+  choices="$(gum choose --no-limit --height 25 \
     --header "Select components to install or sync (Space to toggle, Enter to confirm):" \
-    --selected="oh-my-zsh,zsh-autosuggestions,zsh-autocomplete,zsh-config,gh,claude,agy,vscode,vscode-extensions,xcode,adb,podman,podman-desktop,orca,keepingyouawake,betterdisplay" \
+    --selected="oh-my-zsh,zsh-autosuggestions,zsh-autocomplete,zsh-config,gh,claude,agy,vscode,vscode-extensions,xcode,adb,podman,podman-desktop,orca,keepingyouawake,betterdisplay,claude-desktop,whatsapp,gemini-desktop" \
     "oh-my-zsh" \
     "zsh-autosuggestions" \
     "zsh-autocomplete" \
@@ -1470,6 +1641,9 @@ action_interactive_select() {
     "orca" \
     "keepingyouawake" \
     "betterdisplay" \
+    "claude-desktop" \
+    "whatsapp" \
+    "gemini-desktop" \
     "github-setup" || true)"
 
   if [[ -z "$choices" ]]; then
