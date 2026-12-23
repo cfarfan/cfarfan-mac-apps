@@ -58,8 +58,10 @@ MOUNTED_DMGS=""
 AUTO_YES=0
 FORCE=0
 HAS_GUM=0
+FAILED_COMPONENTS=""
+ANY_FAILED=0
 
-cleanup() {
+detach_dmgs() {
   if [[ -n "$MOUNTED_DMGS" ]]; then
     local mp
     for mp in $MOUNTED_DMGS; do
@@ -68,9 +70,15 @@ cleanup() {
       fi
     done
   fi
+}
+
+cleanup() {
+  detach_dmgs
   rm -rf "$TMP_DIR" 2>/dev/null || true
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # ------------------------------------------------------------------------------
 # UI Helpers (gum with graceful plain fallback)
@@ -1528,6 +1536,40 @@ run_component() {
   esac
 }
 
+# Runs one component so that a failure is reported and the remaining ones still run.
+# The subshell keeps `set -e` active inside the component; do not call this from an
+# `if`, `||` or `!`, which would disable it.
+run_step() {
+  local comp="$1" rc
+  set +e
+  (
+    trap detach_dmgs EXIT
+    set -e
+    run_component "$@"
+  )
+  rc=$?
+  set -e
+  if [[ "$rc" -eq 130 || "$rc" -eq 143 ]]; then
+    exit "$rc"
+  fi
+  if [[ "$rc" -ne 0 ]]; then
+    ui_err "$comp failed (exit $rc). Continuing with the next component."
+    FAILED_COMPONENTS="$FAILED_COMPONENTS $comp"
+  fi
+  refresh_gum_state
+}
+
+# Prints the success message, or the components that failed since the last summary.
+finish_steps() {
+  if [[ -n "$FAILED_COMPONENTS" ]]; then
+    ui_warn "Finished, but these failed:$FAILED_COMPONENTS. Re-run the script to retry them."
+    ANY_FAILED=1
+    FAILED_COMPONENTS=""
+  else
+    ui_ok "$1"
+  fi
+}
+
 action_check_updates() {
   local auto_offer="${1:-1}"
   local report_file="$TMP_DIR/update_report.txt"
@@ -1552,9 +1594,9 @@ action_check_updates() {
   ui_warn "Updates available for:$outdated_list"
   if [[ "$auto_offer" -eq 1 ]] && ui_confirm "Update all outdated components now?"; then
     for comp in $outdated_list; do
-      run_component "$comp" 1
+      run_step "$comp" 1
     done
-    ui_ok "All outdated components updated!"
+    finish_steps "All outdated components updated!"
   fi
 }
 
@@ -1565,28 +1607,29 @@ action_update_all() {
   print_update_report "$report_file"
 
   local comp label st local_v latest_v updated=0
-  while IFS='|' read -r comp label st local_v latest_v; do
+  # Read the list on fd 3: components prompt on stdin and would swallow the rest of it.
+  while IFS='|' read -r comp label st local_v latest_v <&3; do
     if [[ "$st" == "outdated" ]]; then
-      run_component "$comp" 1
+      run_step "$comp" 1 3<&-
       updated=$((updated + 1))
     fi
-  done <"$report_file"
+  done 3<"$report_file"
 
   # Also refresh self-updating CLIs and VS Code extensions if installed
   if command -v claude >/dev/null 2>&1; then
-    install_claude 1
+    run_step claude 1
   fi
   if command -v agy >/dev/null 2>&1; then
-    install_agy 1
+    run_step agy 1
   fi
   if [[ -x "$VSCODE_BIN/code" ]]; then
-    install_vscode_extensions 1
+    run_step vscode-extensions 1
   fi
 
   if [[ "$updated" -eq 0 ]]; then
-    ui_ok "All versioned components were already up to date (CLIs & extensions refreshed)."
+    finish_steps "All versioned components were already up to date (CLIs & extensions refreshed)."
   else
-    ui_ok "Updated $updated component(s)."
+    finish_steps "Updated $updated component(s)."
   fi
 }
 
@@ -1594,9 +1637,9 @@ action_install_all() {
   local components="gum gh oh-my-zsh zsh-autosuggestions zsh-autocomplete zsh-config claude agy vscode vscode-extensions xcode adb podman podman-desktop orca keepingyouawake claude-desktop whatsapp gemini-desktop ghostty"
   local comp
   for comp in $components; do
-    run_component "$comp" 0
+    run_step "$comp" 0
   done
-  ui_ok "Full Mac setup complete! Restart your terminal or run: exec zsh"
+  finish_steps "Full Mac setup complete! Restart your terminal or run: exec zsh"
 }
 
 action_interactive_select() {
@@ -1631,11 +1674,14 @@ action_interactive_select() {
   fi
 
   local item
-  while IFS= read -r item; do
-    [[ -n "$item" ]] && run_component "$item" 0
-  done <<<"$choices"
+  # Read the list on fd 3: components prompt on stdin and would swallow the rest of it.
+  while IFS= read -r item <&3; do
+    if [[ -n "$item" ]]; then
+      run_step "$item" 0 3<&-
+    fi
+  done 3<<<"$choices"
 
-  ui_ok "Selected tasks finished! Run 'exec zsh' if shell config changed."
+  finish_steps "Selected tasks finished! Run 'exec zsh' if shell config changed."
 }
 
 interactive_menu() {
@@ -1749,8 +1795,13 @@ main() {
     menu)
       ensure_gum
       interactive_menu
+      return 0
       ;;
   esac
+
+  if [[ "$ANY_FAILED" -eq 1 ]]; then
+    exit 1
+  fi
 }
 
 main "$@"
