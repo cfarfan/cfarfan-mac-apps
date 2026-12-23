@@ -32,7 +32,6 @@ Safe to re-run as many times as you want on a fresh or existing Mac (Apple Silic
   - Claude Code (`anthropic.claude-code`)
 - **Orca** (`stablyai/orca`)
 - **KeepingYouAwake** (`newmarcel/KeepingYouAwake`)
-- **BetterDisplay** (`waydabber/BetterDisplay`)
 - **Claude Desktop** (`Claude.app`)
 - **WhatsApp Desktop** (`WhatsApp.app`)
 - **Gemini Desktop** (`Gemini.app`)

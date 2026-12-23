@@ -24,7 +24,6 @@ VSCODE_BIN="$VSCODE_APP/Contents/Resources/app/bin"
 XCODE_APP="/Applications/Xcode.app"
 ORCA_APP="/Applications/Orca.app"
 KYA_APP="/Applications/KeepingYouAwake.app"
-BETTERDISPLAY_APP="/Applications/BetterDisplay.app"
 PODMAN_DESKTOP_APP="/Applications/Podman Desktop.app"
 CLAUDE_APP="/Applications/Claude.app"
 WHATSAPP_APP="/Applications/WhatsApp.app"
@@ -945,31 +944,6 @@ install_keepingyouawake() {
   ui_ok "KeepingYouAwake installed (v$(app_bundle_version "$KYA_APP"))."
 }
 
-install_betterdisplay() {
-  ui_header "BetterDisplay"
-  local local_v latest_v
-  local_v="$(app_bundle_version "$BETTERDISPLAY_APP")"
-  latest_v="$(gh_latest_tag "waydabber/BetterDisplay" 2>/dev/null || echo "?")"
-  if is_up_to_date "$local_v" "$latest_v"; then
-    ui_skip "BetterDisplay already up to date (v$local_v)."
-    return 0
-  fi
-
-  local url
-  url="$(gh_asset_url "waydabber/BetterDisplay" "^BetterDisplay-v.*\\.dmg$")"
-  local dmg="$TMP_DIR/betterdisplay.dmg"
-  local mount_point="$TMP_DIR/bd_mount"
-  rm -rf "$mount_point" && mkdir -p "$mount_point"
-  ui_info "Downloading BetterDisplay v$latest_v..."
-  curl -fsSL "$url" -o "$dmg"
-  ui_info "Mounting disk image..."
-  hdiutil attach -nobrowse -quiet -mountpoint "$mount_point" "$dmg"
-  MOUNTED_DMGS="$MOUNTED_DMGS $mount_point"
-  install_app_bundle "$mount_point/BetterDisplay.app" "$BETTERDISPLAY_APP"
-  hdiutil detach "$mount_point" -quiet 2>/dev/null || diskutil eject "$mount_point" >/dev/null 2>&1 || true
-  ui_ok "BetterDisplay installed (v$(app_bundle_version "$BETTERDISPLAY_APP"))."
-}
-
 install_adb() {
   ui_header "Android Platform Tools (adb & fastboot)"
   local local_v latest_v
@@ -1431,19 +1405,7 @@ collect_update_report() {
   fi
   printf "keepingyouawake|KeepingYouAwake|%s|%s|%s\n" "$st" "${local_v:--}" "$latest_v" >>"$report_file"
 
-  # 18. BetterDisplay
-  local_v="$(app_bundle_version "$BETTERDISPLAY_APP")"
-  latest_v="$(gh_latest_tag "waydabber/BetterDisplay" 2>/dev/null || echo "?")"
-  if [[ -z "$local_v" ]]; then
-    st="missing"
-  elif is_up_to_date "$local_v" "$latest_v"; then
-    st="current"
-  else
-    st="outdated"
-  fi
-  printf "betterdisplay|BetterDisplay|%s|%s|%s\n" "$st" "${local_v:--}" "$latest_v" >>"$report_file"
-
-  # 19. Claude Desktop
+  # 18. Claude Desktop
   local_v="$(app_bundle_version "$CLAUDE_APP")"
   latest_v="$(cask_version "claude" 2>/dev/null || echo "?")"
   if [[ -z "$local_v" ]]; then
@@ -1455,7 +1417,7 @@ collect_update_report() {
   fi
   printf "claude-desktop|Claude Desktop|%s|%s|%s\n" "$st" "${local_v:--}" "$latest_v" >>"$report_file"
 
-  # 20. WhatsApp Desktop
+  # 19. WhatsApp Desktop
   local_v="$(app_bundle_version "$WHATSAPP_APP")"
   latest_v="$(cask_version "whatsapp" 2>/dev/null || echo "?")"
   local wa_norm="$local_v"
@@ -1471,7 +1433,7 @@ collect_update_report() {
   fi
   printf "whatsapp|WhatsApp Desktop|%s|%s|%s\n" "$st" "${local_v:--}" "$latest_v" >>"$report_file"
 
-  # 21. Gemini Desktop
+  # 20. Gemini Desktop
   local_v="$(app_bundle_version "$GEMINI_APP")"
   latest_v="$(cask_version "google-gemini" 2>/dev/null || echo "?")"
   if [[ -z "$local_v" ]]; then
@@ -1538,7 +1500,6 @@ run_component() {
     podman-desktop)      install_podman_desktop ;;
     orca)                install_orca ;;
     keepingyouawake)     install_keepingyouawake ;;
-    betterdisplay)       install_betterdisplay ;;
     claude-desktop)      install_claude_desktop ;;
     whatsapp)            install_whatsapp ;;
     gemini-desktop)      install_gemini_desktop ;;
@@ -1612,7 +1573,7 @@ action_update_all() {
 }
 
 action_install_all() {
-  local components="gum gh oh-my-zsh zsh-autosuggestions zsh-autocomplete zsh-config claude agy vscode vscode-extensions xcode adb podman podman-desktop orca keepingyouawake betterdisplay claude-desktop whatsapp gemini-desktop"
+  local components="gum gh oh-my-zsh zsh-autosuggestions zsh-autocomplete zsh-config claude agy vscode vscode-extensions xcode adb podman podman-desktop orca keepingyouawake claude-desktop whatsapp gemini-desktop"
   local comp
   for comp in $components; do
     run_component "$comp" 0
@@ -1622,9 +1583,9 @@ action_install_all() {
 
 action_interactive_select() {
   local choices
-  choices="$(gum choose --no-limit --height 25 \
+  choices="$(gum choose --no-limit --height 24 \
     --header "Select components to install or sync (Space to toggle, Enter to confirm):" \
-    --selected="oh-my-zsh,zsh-autosuggestions,zsh-autocomplete,zsh-config,gh,claude,agy,vscode,vscode-extensions,xcode,adb,podman,podman-desktop,orca,keepingyouawake,betterdisplay,claude-desktop,whatsapp,gemini-desktop" \
+    --selected="oh-my-zsh,zsh-autosuggestions,zsh-autocomplete,zsh-config,gh,claude,agy,vscode,vscode-extensions,xcode,adb,podman,podman-desktop,orca,keepingyouawake,claude-desktop,whatsapp,gemini-desktop" \
     "oh-my-zsh" \
     "zsh-autosuggestions" \
     "zsh-autocomplete" \
@@ -1640,7 +1601,6 @@ action_interactive_select() {
     "podman-desktop" \
     "orca" \
     "keepingyouawake" \
-    "betterdisplay" \
     "claude-desktop" \
     "whatsapp" \
     "gemini-desktop" \
