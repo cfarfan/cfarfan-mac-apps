@@ -1,0 +1,1149 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# cfarfan-mac-apps.sh
+# Interactive macOS bootstrap, app installer, GitHub setup & update checker
+# powered by Charm's `gum` (https://github.com/charmbracelet/gum).
+#
+# Designed to run on a fresh macOS machine (Apple Silicon or Intel) without
+# requiring Homebrew or sudo.
+# ==============================================================================
+
+set -euo pipefail
+
+# ------------------------------------------------------------------------------
+# Globals & Environment
+# ------------------------------------------------------------------------------
+SCRIPT_NAME="$(basename "$0")"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+LOCAL_BIN="$HOME/.local/bin"
+VSCODE_APP="/Applications/Visual Studio Code.app"
+VSCODE_BIN="$VSCODE_APP/Contents/Resources/app/bin"
+ORCA_APP="/Applications/Orca.app"
+KYA_APP="/Applications/KeepingYouAwake.app"
+BETTERDISPLAY_APP="/Applications/BetterDisplay.app"
+OMZ_DIR="${ZSH:-$HOME/.oh-my-zsh}"
+ZSH_CUSTOM_DIR="${ZSH_CUSTOM:-$OMZ_DIR/custom}"
+ZSHRC="$HOME/.zshrc"
+
+# Ensure user-local and Homebrew bins are visible in this session
+export PATH="$LOCAL_BIN:$VSCODE_BIN:/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+ARCH="$(uname -m)"
+if [[ "$ARCH" == "arm64" ]]; then
+  VSCODE_OS="darwin-arm64"
+  GUM_ARCH="Darwin_arm64"
+  GH_ARCH="macOS_arm64"
+  ORCA_ARCH="arm64"
+else
+  VSCODE_OS="darwin"
+  GUM_ARCH="Darwin_x86_64"
+  GH_ARCH="macOS_amd64"
+  ORCA_ARCH="x64"
+fi
+
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cfarfan-mac-apps.XXXXXX")"
+MOUNTED_DMGS=""
+AUTO_YES=0
+HAS_GUM=0
+
+cleanup() {
+  if [[ -n "$MOUNTED_DMGS" ]]; then
+    local mp
+    for mp in $MOUNTED_DMGS; do
+      if [[ -d "$mp" ]]; then
+        hdiutil detach "$mp" -quiet 2>/dev/null || diskutil eject "$mp" >/dev/null 2>&1 || true
+      fi
+    done
+  fi
+  rm -rf "$TMP_DIR" 2>/dev/null || true
+}
+trap cleanup EXIT INT TERM
+
+# ------------------------------------------------------------------------------
+# UI Helpers (gum with graceful plain fallback)
+# ------------------------------------------------------------------------------
+refresh_gum_state() {
+  if command -v gum >/dev/null 2>&1 && [[ -t 1 ]]; then
+    HAS_GUM=1
+  else
+    HAS_GUM=0
+  fi
+}
+
+ui_banner() {
+  local title="cfarfan-mac-apps"
+  local subtitle="macOS Setup • GitHub • Update Manager ($ARCH)"
+  if [[ "$HAS_GUM" -eq 1 ]]; then
+    gum style \
+      --border rounded \
+      --border-foreground 212 \
+      --padding "0 2" \
+      --margin "1 0" \
+      --align center \
+      --bold \
+      "$title" \
+      "$subtitle"
+  else
+    printf "\n==================================================\n"
+    printf "  %s — %s\n" "$title" "$subtitle"
+    printf "==================================================\n\n"
+  fi
+}
+
+ui_header() {
+  local msg="$1"
+  if [[ "$HAS_GUM" -eq 1 ]]; then
+    gum style --foreground 212 --bold --margin "1 0 0 0" "▸ $msg"
+  else
+    printf "\n==> %s\n" "$msg"
+  fi
+}
+
+ui_info() {
+  local msg="$1"
+  if [[ "$HAS_GUM" -eq 1 ]]; then
+    gum style --foreground 81 "  • $msg"
+  else
+    printf "  • %s\n" "$msg"
+  fi
+}
+
+ui_ok() {
+  local msg="$1"
+  if [[ "$HAS_GUM" -eq 1 ]]; then
+    gum style --foreground 42 "  ✓ $msg"
+  else
+    printf "  [OK] %s\n" "$msg"
+  fi
+}
+
+ui_warn() {
+  local msg="$1"
+  if [[ "$HAS_GUM" -eq 1 ]]; then
+    gum style --foreground 214 "  ! $msg"
+  else
+    printf "  [WARN] %s\n" "$msg"
+  fi
+}
+
+ui_err() {
+  local msg="$1"
+  if [[ "$HAS_GUM" -eq 1 ]]; then
+    gum style --foreground 196 --bold "  ✗ $msg" >&2
+  else
+    printf "  [ERROR] %s\n" "$msg" >&2
+  fi
+}
+
+ui_confirm() {
+  local prompt="$1"
+  if [[ "$AUTO_YES" -eq 1 ]]; then
+    return 0
+  fi
+  if [[ "$HAS_GUM" -eq 1 ]]; then
+    gum confirm "$prompt"
+  else
+    local reply
+    read -r -p "$prompt [y/N]: " reply
+    [[ "$reply" =~ ^[Yy]$ ]]
+  fi
+}
+
+ui_input() {
+  local prompt="$1"
+  local placeholder="${2:-}"
+  local default_val="${3:-}"
+  if [[ "$HAS_GUM" -eq 1 ]]; then
+    gum input --prompt "$prompt " --placeholder "$placeholder" --value "$default_val"
+  else
+    local reply
+    if [[ -n "$default_val" ]]; then
+      read -r -p "$prompt [$default_val]: " reply
+      printf "%s\n" "${reply:-$default_val}"
+    else
+      read -r -p "$prompt: " reply
+      printf "%s\n" "$reply"
+    fi
+  fi
+}
+
+# ------------------------------------------------------------------------------
+# Network, GitHub API & Version Helpers
+# ------------------------------------------------------------------------------
+github_token() {
+  if [[ -n "${GITHUB_TOKEN:-}" ]]; then
+    printf "%s" "$GITHUB_TOKEN"
+  elif command -v gh >/dev/null 2>&1; then
+    gh auth token 2>/dev/null || true
+  fi
+}
+
+gh_api_get() {
+  local url="$1"
+  local out="$2"
+  local token
+  token="$(github_token)"
+  if [[ -n "$token" ]]; then
+    curl -fsSL \
+      -H "Accept: application/vnd.github+json" \
+      -H "Authorization: Bearer $token" \
+      "$url" -o "$out"
+  else
+    curl -fsSL \
+      -H "Accept: application/vnd.github+json" \
+      "$url" -o "$out"
+  fi
+}
+
+# Returns cached GitHub latest release JSON path for owner/repo
+gh_latest_release_json() {
+  local repo="$1"
+  local safe_name
+  safe_name="$(printf "%s" "$repo" | tr '/' '_')"
+  local cache_file="$TMP_DIR/gh_release_${safe_name}.json"
+  if [[ ! -f "$cache_file" ]]; then
+    gh_api_get "https://api.github.com/repos/${repo}/releases/latest" "$cache_file" || return 1
+  fi
+  printf "%s\n" "$cache_file"
+}
+
+gh_latest_tag() {
+  local repo="$1"
+  local json_file
+  json_file="$(gh_latest_release_json "$repo")" || return 1
+  python3 -c 'import json, sys; d=json.load(open(sys.argv[1])); print(d.get("tag_name", "").lstrip("v"))' "$json_file"
+}
+
+gh_asset_url() {
+  local repo="$1"
+  local pattern="$2"
+  local json_file
+  json_file="$(gh_latest_release_json "$repo")" || return 1
+  python3 -c '
+import json, re, sys
+d = json.load(open(sys.argv[1]))
+pat = re.compile(sys.argv[2])
+for a in d.get("assets", []):
+    if pat.search(a.get("name", "")):
+        print(a["browser_download_url"])
+        sys.exit(0)
+sys.exit(1)
+' "$json_file" "$pattern"
+}
+
+# Compare two semver-like strings: prints "older", "same", or "newer" (v1 vs v2)
+compare_versions() {
+  python3 -c '
+import re, sys
+def norm(v):
+    v = v.strip().lstrip("v")
+    parts = [int(x) for x in re.findall(r"\d+", v)]
+    return parts or [0]
+a, b = norm(sys.argv[1]), norm(sys.argv[2])
+n = max(len(a), len(b))
+a += [0] * (n - len(a))
+b += [0] * (n - len(b))
+if a < b:
+    print("older")
+elif a == b:
+    print("same")
+else:
+    print("newer")
+' "$1" "$2"
+}
+
+app_bundle_version() {
+  local app_path="$1"
+  if [[ -d "$app_path" ]]; then
+    defaults read "$app_path/Contents/Info" CFBundleShortVersionString 2>/dev/null || echo "unknown"
+  else
+    echo ""
+  fi
+}
+
+git_repo_status() {
+  local repo_dir="$1"
+  if [[ ! -d "$repo_dir/.git" ]]; then
+    echo "missing||"
+    return 0
+  fi
+  local local_sha remote_sha behind
+  local_sha="$(git -C "$repo_dir" rev-parse --short HEAD 2>/dev/null || echo "unknown")"
+  if git -C "$repo_dir" fetch --quiet --depth=1 2>/dev/null; then
+    remote_sha="$(git -C "$repo_dir" rev-parse --short '@{u}' 2>/dev/null || echo "$local_sha")"
+    behind="$(git -C "$repo_dir" rev-list --count 'HEAD..@{u}' 2>/dev/null || echo "0")"
+    if [[ "$behind" -gt 0 ]]; then
+      echo "outdated|$local_sha|$remote_sha ($behind behind)"
+    else
+      echo "current|$local_sha|$remote_sha"
+    fi
+  else
+    echo "current|$local_sha|offline"
+  fi
+}
+
+install_app_bundle() {
+  local src_app="$1"
+  local dest_app="$2"
+  local backup_app="${dest_app}.bak.$$"
+
+  if [[ -d "$dest_app" ]]; then
+    mv "$dest_app" "$backup_app"
+  fi
+  if ditto "$src_app" "$dest_app"; then
+    rm -rf "$backup_app" 2>/dev/null || true
+  else
+    if [[ -d "$backup_app" ]]; then
+      mv "$backup_app" "$dest_app"
+    fi
+    return 1
+  fi
+}
+
+# ------------------------------------------------------------------------------
+# Prerequisites & Gum Bootstrap
+# ------------------------------------------------------------------------------
+ensure_macos() {
+  if [[ "$(uname -s)" != "Darwin" ]]; then
+    ui_err "This script is designed for macOS (Darwin)."
+    exit 1
+  fi
+}
+
+ensure_xcode_clt() {
+  if xcode-select -p >/dev/null 2>&1 && git --version >/dev/null 2>&1; then
+    return 0
+  fi
+  ui_warn "Xcode Command Line Tools (git, python3, etc.) are not installed yet."
+  ui_info "Launching macOS Command Line Tools installer..."
+  xcode-select --install 2>/dev/null || true
+  printf "\nPlease click 'Install' in the macOS popup, wait for it to finish,\n"
+  printf "and press Enter here to continue..."
+  read -r _
+  if ! xcode-select -p >/dev/null 2>&1; then
+    ui_err "Xcode Command Line Tools still not detected. Re-run after installation finishes."
+    exit 1
+  fi
+  ui_ok "Xcode Command Line Tools detected."
+}
+
+install_gum() {
+  mkdir -p "$LOCAL_BIN"
+  local url
+  url="$(gh_asset_url "charmbracelet/gum" "^gum_.*_${GUM_ARCH}\\.tar\\.gz$")"
+  local archive="$TMP_DIR/gum.tar.gz"
+  local extract_dir="$TMP_DIR/gum_extract"
+  mkdir -p "$extract_dir"
+  curl -fsSL "$url" -o "$archive"
+  tar -xzf "$archive" -C "$extract_dir"
+  local gum_bin
+  gum_bin="$(find "$extract_dir" -type f -name gum -perm -u+x | head -n 1)"
+  if [[ -z "$gum_bin" ]]; then
+    ui_err "Could not find gum binary in downloaded archive."
+    return 1
+  fi
+  cp "$gum_bin" "$LOCAL_BIN/gum"
+  chmod +x "$LOCAL_BIN/gum"
+  refresh_gum_state
+  ui_ok "gum installed: $("$LOCAL_BIN/gum" --version)"
+}
+
+ensure_gum() {
+  refresh_gum_state
+  if command -v gum >/dev/null 2>&1; then
+    return 0
+  fi
+  printf "==> Bootstrapping Charm gum into %s...\n" "$LOCAL_BIN/gum"
+  install_gum
+}
+
+# ------------------------------------------------------------------------------
+# Install / Update Functions
+# ------------------------------------------------------------------------------
+install_gh() {
+  ui_header "GitHub CLI (gh)"
+  mkdir -p "$LOCAL_BIN"
+  local url
+  url="$(gh_asset_url "cli/cli" "^gh_.*_${GH_ARCH}\\.zip$")"
+  local archive="$TMP_DIR/gh.zip"
+  local extract_dir="$TMP_DIR/gh_extract"
+  rm -rf "$extract_dir" && mkdir -p "$extract_dir"
+  ui_info "Downloading GitHub CLI ($GH_ARCH)..."
+  curl -fsSL "$url" -o "$archive"
+  ditto -xk "$archive" "$extract_dir"
+  local gh_bin
+  gh_bin="$(find "$extract_dir" -type f -path '*/bin/gh' | head -n 1)"
+  if [[ -z "$gh_bin" ]]; then
+    ui_err "Could not locate gh binary in archive."
+    return 1
+  fi
+  cp "$gh_bin" "$LOCAL_BIN/gh"
+  chmod +x "$LOCAL_BIN/gh"
+  ui_ok "GitHub CLI ready: $("$LOCAL_BIN/gh" --version | head -n 1)"
+}
+
+install_oh_my_zsh() {
+  ui_header "Oh My Zsh"
+  if [[ -d "$OMZ_DIR/.git" ]]; then
+    ui_info "Oh My Zsh already installed — updating..."
+    git -C "$OMZ_DIR" pull --ff-only --quiet
+    ui_ok "Oh My Zsh updated ($(git -C "$OMZ_DIR" rev-parse --short HEAD))."
+  else
+    local installer="$TMP_DIR/install-ohmyzsh.sh"
+    ui_info "Downloading and running Oh My Zsh installer (unattended)..."
+    curl -fsSL "https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh" -o "$installer"
+    sh "$installer" --unattended
+    ui_ok "Oh My Zsh installed to $OMZ_DIR."
+  fi
+}
+
+install_zsh_plugin_repo() {
+  local name="$1"
+  local repo_url="$2"
+  local target_dir="$ZSH_CUSTOM_DIR/plugins/$name"
+
+  ui_header "$name"
+  if [[ ! -d "$OMZ_DIR" ]]; then
+    ui_warn "Oh My Zsh not installed yet — installing Oh My Zsh first..."
+    install_oh_my_zsh
+  fi
+  mkdir -p "$ZSH_CUSTOM_DIR/plugins"
+
+  if [[ -d "$target_dir/.git" ]]; then
+    ui_info "Updating $name..."
+    git -C "$target_dir" pull --ff-only --quiet
+    ui_ok "$name updated ($(git -C "$target_dir" rev-parse --short HEAD))."
+  else
+    ui_info "Cloning $name..."
+    git clone --depth 1 "$repo_url" "$target_dir"
+    ui_ok "$name installed."
+  fi
+}
+
+install_zsh_autosuggestions() {
+  install_zsh_plugin_repo "zsh-autosuggestions" "https://github.com/zsh-users/zsh-autosuggestions.git"
+}
+
+install_zsh_autocomplete() {
+  install_zsh_plugin_repo "zsh-autocomplete" "https://github.com/marlonrichert/zsh-autocomplete.git"
+}
+
+configure_zsh_profile() {
+  ui_header "Zsh PATH & Plugins Config (~/.zshrc)"
+  touch "$ZSHRC"
+
+  python3 - "$ZSHRC" <<'PYEOF'
+import re, sys
+from pathlib import Path
+
+zshrc = Path(sys.argv[1])
+content = zshrc.read_text(encoding="utf-8")
+
+path_line = 'export PATH="$HOME/.local/bin:/Applications/Visual Studio Code.app/Contents/Resources/app/bin:$PATH"'
+path_comment = '# Include ~/.local/bin (claude, agy, gum, gh) and VS Code CLI (code) in PATH'
+
+has_local_bin = "$HOME/.local/bin" in content or "~/.local/bin" in content
+has_vscode_bin = "Visual Studio Code.app/Contents/Resources/app/bin" in content
+
+if not (has_local_bin and has_vscode_bin):
+    # Replace commented OMZ PATH template if present, else prepend cleanly
+    omz_placeholder = re.compile(
+        r"# If you come from bash you might have to change your \$PATH\.\n# export PATH=.*\n"
+    )
+    existing_our_line = re.compile(
+        r"# Include ~/\.local/bin.*\nexport PATH=.*\n"
+    )
+    replacement = f"{path_comment}\n{path_line}\n"
+    if existing_our_line.search(content):
+        content = existing_our_line.sub(replacement, content, count=1)
+    elif omz_placeholder.search(content):
+        content = omz_placeholder.sub(replacement, content, count=1)
+    else:
+        content = replacement + "\n" + content
+
+# Ensure desired plugins are present in plugins=(...)
+required_plugins = ["git", "zsh-autosuggestions", "zsh-autocomplete"]
+plugins_re = re.compile(r"^plugins=\(([^)]*)\)", re.MULTILINE | re.DOTALL)
+m = plugins_re.search(content)
+if m:
+    current = m.group(1).split()
+    for p in required_plugins:
+        if p not in current:
+            current.append(p)
+    new_plugins_block = "plugins=(" + " ".join(current) + ")"
+    content = content[:m.start()] + new_plugins_block + content[m.end():]
+
+zshrc.write_text(content, encoding="utf-8")
+PYEOF
+
+  ui_ok "Updated $ZSHRC (PATH includes ~/.local/bin & VS Code CLI; plugins enabled)."
+}
+
+install_claude() {
+  ui_header "Claude Code CLI (claude)"
+  if command -v claude >/dev/null 2>&1; then
+    ui_info "Claude Code already installed — checking for updates..."
+    claude update || true
+    ui_ok "Claude Code ready: $(claude --version 2>/dev/null || echo 'installed')"
+  else
+    ui_info "Running official Claude Code installer..."
+    curl -fsSL https://claude.ai/install.sh | bash
+    ui_ok "Claude Code installed: $("$LOCAL_BIN/claude" --version 2>/dev/null || echo 'installed')"
+  fi
+}
+
+install_agy() {
+  ui_header "Google Antigravity CLI (agy)"
+  if command -v agy >/dev/null 2>&1; then
+    ui_info "Antigravity CLI already installed — running agy update..."
+    agy update || true
+    ui_ok "Antigravity CLI ready: $(agy --version 2>/dev/null || echo 'installed')"
+  else
+    ui_info "Running official Antigravity CLI installer..."
+    curl -fsSL https://antigravity.google/cli/install.sh | bash
+    ui_ok "Antigravity CLI installed: $("$LOCAL_BIN/agy" --version 2>/dev/null || echo 'installed')"
+  fi
+}
+
+vscode_latest_json() {
+  local cache_file="$TMP_DIR/vscode_latest.json"
+  if [[ ! -f "$cache_file" ]]; then
+    curl -fsSL "https://update.code.visualstudio.com/api/update/${VSCODE_OS}/stable/latest" -o "$cache_file" || return 1
+  fi
+  printf "%s\n" "$cache_file"
+}
+
+install_vscode() {
+  ui_header "Visual Studio Code ($VSCODE_OS)"
+  local archive="$TMP_DIR/vscode.zip"
+  local extract_dir="$TMP_DIR/vscode_extract"
+  rm -rf "$extract_dir" && mkdir -p "$extract_dir"
+  ui_info "Downloading Visual Studio Code stable..."
+  curl -fsSL "https://update.code.visualstudio.com/latest/${VSCODE_OS}/stable" -o "$archive"
+  ui_info "Extracting Visual Studio Code..."
+  ditto -xk "$archive" "$extract_dir"
+  install_app_bundle "$extract_dir/Visual Studio Code.app" "$VSCODE_APP"
+  ui_ok "Visual Studio Code installed (v$(app_bundle_version "$VSCODE_APP"))."
+}
+
+install_vscode_extensions() {
+  ui_header "VS Code Extensions (Antigravity + Claude Code)"
+  if [[ ! -x "$VSCODE_BIN/code" ]]; then
+    ui_warn "Visual Studio Code not installed yet — installing VS Code first..."
+    install_vscode
+  fi
+  ui_info "Installing/updating google.google-antigravity and anthropic.claude-code..."
+  "$VSCODE_BIN/code" \
+    --install-extension google.google-antigravity \
+    --install-extension anthropic.claude-code \
+    --force
+  ui_ok "VS Code extensions installed/updated."
+}
+
+install_orca() {
+  ui_header "Orca by StablyAI ($ORCA_ARCH)"
+  local pattern
+  if [[ "$ORCA_ARCH" == "arm64" ]]; then
+    pattern="^Orca-.*-arm64-mac\\.zip$"
+  else
+    pattern="^Orca-[0-9].*-mac\\.zip$"
+  fi
+  local url
+  url="$(gh_asset_url "stablyai/orca" "$pattern")"
+  local archive="$TMP_DIR/orca.zip"
+  local extract_dir="$TMP_DIR/orca_extract"
+  rm -rf "$extract_dir" && mkdir -p "$extract_dir"
+  ui_info "Downloading Orca..."
+  curl -fsSL "$url" -o "$archive"
+  ditto -xk "$archive" "$extract_dir"
+  install_app_bundle "$extract_dir/Orca.app" "$ORCA_APP"
+  ui_ok "Orca installed (v$(app_bundle_version "$ORCA_APP"))."
+}
+
+install_keepingyouawake() {
+  ui_header "KeepingYouAwake"
+  local url
+  url="$(gh_asset_url "newmarcel/KeepingYouAwake" "^KeepingYouAwake-.*\\.zip$")"
+  local archive="$TMP_DIR/keepingyouawake.zip"
+  local extract_dir="$TMP_DIR/kya_extract"
+  rm -rf "$extract_dir" && mkdir -p "$extract_dir"
+  ui_info "Downloading KeepingYouAwake..."
+  curl -fsSL "$url" -o "$archive"
+  ditto -xk "$archive" "$extract_dir"
+  install_app_bundle "$extract_dir/KeepingYouAwake.app" "$KYA_APP"
+  ui_ok "KeepingYouAwake installed (v$(app_bundle_version "$KYA_APP"))."
+}
+
+install_betterdisplay() {
+  ui_header "BetterDisplay"
+  local url
+  url="$(gh_asset_url "waydabber/BetterDisplay" "^BetterDisplay-v.*\\.dmg$")"
+  local dmg="$TMP_DIR/betterdisplay.dmg"
+  local mount_point="$TMP_DIR/bd_mount"
+  mkdir -p "$mount_point"
+  ui_info "Downloading BetterDisplay..."
+  curl -fsSL "$url" -o "$dmg"
+  ui_info "Mounting disk image..."
+  hdiutil attach -nobrowse -quiet -mountpoint "$mount_point" "$dmg"
+  MOUNTED_DMGS="$MOUNTED_DMGS $mount_point"
+  install_app_bundle "$mount_point/BetterDisplay.app" "$BETTERDISPLAY_APP"
+  hdiutil detach "$mount_point" -quiet 2>/dev/null || diskutil eject "$mount_point" >/dev/null 2>&1 || true
+  ui_ok "BetterDisplay installed (v$(app_bundle_version "$BETTERDISPLAY_APP"))."
+}
+
+# ------------------------------------------------------------------------------
+# GitHub Setup Wizard
+# ------------------------------------------------------------------------------
+setup_github() {
+  ui_header "GitHub & Git Setup"
+
+  # 1. Global Git identity
+  local cur_name cur_email new_name new_email
+  cur_name="$(git config --global user.name 2>/dev/null || true)"
+  cur_email="$(git config --global user.email 2>/dev/null || true)"
+
+  if [[ -n "$cur_name" && -n "$cur_email" ]]; then
+    ui_ok "Git identity already configured: $cur_name <$cur_email>"
+    if ui_confirm "Update global git name/email?"; then
+      new_name="$(ui_input "Git user.name:" "Your Name" "$cur_name")"
+      new_email="$(ui_input "Git user.email:" "you@example.com" "$cur_email")"
+      [[ -n "$new_name" ]] && git config --global user.name "$new_name"
+      [[ -n "$new_email" ]] && git config --global user.email "$new_email"
+    fi
+  else
+    new_name="$(ui_input "Git user.name:" "Your Name" "")"
+    new_email="$(ui_input "Git user.email:" "you@example.com" "")"
+    [[ -n "$new_name" ]] && git config --global user.name "$new_name"
+    [[ -n "$new_email" ]] && git config --global user.email "$new_email"
+  fi
+
+  git config --global init.defaultBranch main
+  git config --global pull.rebase false
+  ui_ok "Git defaults set (init.defaultBranch=main, pull.rebase=false)."
+
+  # 2. GitHub CLI (gh)
+  if ! command -v gh >/dev/null 2>&1; then
+    install_gh
+  else
+    ui_ok "GitHub CLI installed: $(gh --version | head -n 1)"
+  fi
+
+  # 3. GitHub Authentication
+  if gh auth status >/dev/null 2>&1; then
+    ui_ok "Already authenticated with GitHub via gh."
+  else
+    if ui_confirm "Log in to GitHub now via 'gh auth login'?"; then
+      gh auth login -p https -w
+    fi
+  fi
+
+  # 4. SSH Key setup for GitHub
+  local ssh_key="$HOME/.ssh/id_ed25519"
+  if [[ -f "${ssh_key}.pub" ]]; then
+    ui_ok "SSH key already exists at ${ssh_key}.pub"
+  else
+    if ui_confirm "Generate a new Ed25519 SSH key for GitHub?"; then
+      mkdir -p "$HOME/.ssh"
+      chmod 700 "$HOME/.ssh"
+      local key_email
+      key_email="$(git config --global user.email 2>/dev/null || echo "${USER}@$(hostname)")"
+      ssh-keygen -t ed25519 -C "$key_email" -f "$ssh_key"
+      eval "$(ssh-agent -s)" >/dev/null 2>&1 || true
+
+      # Configure macOS Keychain SSH config
+      if [[ ! -f "$HOME/.ssh/config" ]] || ! grep -q "Host github.com" "$HOME/.ssh/config"; then
+        cat >>"$HOME/.ssh/config" <<'EOF'
+
+Host github.com
+  AddKeysToAgent yes
+  UseKeychain yes
+  IdentityFile ~/.ssh/id_ed25519
+EOF
+        chmod 600 "$HOME/.ssh/config"
+      fi
+      ssh-add --apple-use-keychain "$ssh_key" 2>/dev/null || ssh-add "$ssh_key" || true
+
+      if gh auth status >/dev/null 2>&1 && ui_confirm "Upload this SSH key to your GitHub account via gh?"; then
+        local key_title
+        key_title="$(scutil --get ComputerName 2>/dev/null || hostname)"
+        gh ssh-key add "${ssh_key}.pub" --title "$key_title"
+        ui_ok "SSH key uploaded to GitHub as '$key_title'."
+      else
+        pbcopy <"${ssh_key}.pub"
+        ui_info "Public key copied to clipboard — paste it at https://github.com/settings/ssh/new"
+      fi
+    fi
+  fi
+
+  # 5. Offer to create/push this script's repository on GitHub if no remote yet
+  if [[ -d "$SCRIPT_DIR/.git" ]] && ! git -C "$SCRIPT_DIR" remote get-url origin >/dev/null 2>&1; then
+    if gh auth status >/dev/null 2>&1 && ui_confirm "Publish this repo ($(basename "$SCRIPT_DIR")) to your GitHub account?"; then
+      local visibility="public"
+      if [[ "$HAS_GUM" -eq 1 ]]; then
+        visibility="$(gum choose --header "Repository visibility:" "public" "private")"
+      fi
+      gh repo create "$(basename "$SCRIPT_DIR")" "--${visibility}" --source="$SCRIPT_DIR" --remote=origin --push
+      ui_ok "Repository published and pushed to GitHub!"
+    fi
+  fi
+}
+
+# ------------------------------------------------------------------------------
+# Status & Update Checker
+# ------------------------------------------------------------------------------
+# Emits "component|label|status|local_ver|latest_ver" lines into a file
+collect_update_report() {
+  local report_file="$1"
+  : >"$report_file"
+
+  local local_v latest_v cmp st
+
+  # 1. Self repo (if remote configured)
+  if [[ -d "$SCRIPT_DIR/.git" ]] && git -C "$SCRIPT_DIR" remote get-url origin >/dev/null 2>&1; then
+    IFS='|' read -r st local_v latest_v <<<"$(git_repo_status "$SCRIPT_DIR")"
+    printf "self|cfarfan-mac-apps (repo)|%s|%s|%s\n" "$st" "$local_v" "$latest_v" >>"$report_file"
+  fi
+
+  # 2. gum
+  local_v=""
+  if command -v gum >/dev/null 2>&1; then
+    local_v="$(gum --version 2>/dev/null | sed -E 's/.*v([0-9]+\.[0-9]+\.[0-9]+).*/\1/' || true)"
+  fi
+  latest_v="$(gh_latest_tag "charmbracelet/gum" 2>/dev/null || echo "?")"
+  if [[ -z "$local_v" ]]; then
+    st="missing"
+  elif [[ "$latest_v" == "?" ]]; then
+    st="current"
+  else
+    cmp="$(compare_versions "$local_v" "$latest_v")"
+    [[ "$cmp" == "older" ]] && st="outdated" || st="current"
+  fi
+  printf "gum|Charm gum|%s|%s|%s\n" "$st" "${local_v:--}" "$latest_v" >>"$report_file"
+
+  # 3. GitHub CLI (gh)
+  local_v=""
+  if command -v gh >/dev/null 2>&1; then
+    local_v="$(gh --version 2>/dev/null | head -n 1 | awk '{print $3}' || true)"
+  fi
+  latest_v="$(gh_latest_tag "cli/cli" 2>/dev/null || echo "?")"
+  if [[ -z "$local_v" ]]; then
+    st="missing"
+  elif [[ "$latest_v" == "?" ]]; then
+    st="current"
+  else
+    cmp="$(compare_versions "$local_v" "$latest_v")"
+    [[ "$cmp" == "older" ]] && st="outdated" || st="current"
+  fi
+  printf "gh|GitHub CLI (gh)|%s|%s|%s\n" "$st" "${local_v:--}" "$latest_v" >>"$report_file"
+
+  # 4. Oh My Zsh
+  IFS='|' read -r st local_v latest_v <<<"$(git_repo_status "$OMZ_DIR")"
+  printf "oh-my-zsh|Oh My Zsh|%s|%s|%s\n" "$st" "${local_v:--}" "${latest_v:--}" >>"$report_file"
+
+  # 5. zsh-autosuggestions
+  IFS='|' read -r st local_v latest_v <<<"$(git_repo_status "$ZSH_CUSTOM_DIR/plugins/zsh-autosuggestions")"
+  printf "zsh-autosuggestions|zsh-autosuggestions|%s|%s|%s\n" "$st" "${local_v:--}" "${latest_v:--}" >>"$report_file"
+
+  # 6. zsh-autocomplete
+  IFS='|' read -r st local_v latest_v <<<"$(git_repo_status "$ZSH_CUSTOM_DIR/plugins/zsh-autocomplete")"
+  printf "zsh-autocomplete|zsh-autocomplete|%s|%s|%s\n" "$st" "${local_v:--}" "${latest_v:--}" >>"$report_file"
+
+  # 7. Zsh PATH & Plugins config
+  if [[ -f "$ZSHRC" ]] \
+    && grep -q '\.local/bin' "$ZSHRC" \
+    && grep -q 'zsh-autosuggestions' "$ZSHRC" \
+    && grep -q 'zsh-autocomplete' "$ZSHRC"; then
+    printf "zsh-config|Zsh PATH & Plugins|current|configured|configured\n" >>"$report_file"
+  else
+    printf "zsh-config|Zsh PATH & Plugins|missing|incomplete|configured\n" >>"$report_file"
+  fi
+
+  # 8. Claude Code CLI
+  local_v=""
+  if command -v claude >/dev/null 2>&1; then
+    local_v="$(claude --version 2>/dev/null | awk '{print $1}' || true)"
+  fi
+  if [[ -z "$local_v" ]]; then
+    printf "claude|Claude Code CLI|missing|-|managed\n" >>"$report_file"
+  else
+    printf "claude|Claude Code CLI|current|%s|self-update\n" "$local_v" >>"$report_file"
+  fi
+
+  # 9. Antigravity CLI
+  local_v=""
+  if command -v agy >/dev/null 2>&1; then
+    local_v="$(agy --version 2>/dev/null | head -n 1 | awk '{print $1}' || true)"
+  fi
+  latest_v="self-update"
+  local agy_json="$TMP_DIR/agy_releases.json"
+  if curl -fsSL "https://antigravity.google/api/releases.json" -o "$agy_json" 2>/dev/null; then
+    latest_v="$(python3 -c '
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+    for k in ("cli", "agy", "antigravity-cli"):
+        v = d.get(k)
+        if isinstance(v, dict) and v.get("version"):
+            print(str(v["version"]).lstrip("v"))
+            sys.exit(0)
+        elif isinstance(v, str) and v:
+            print(v.lstrip("v"))
+            sys.exit(0)
+except Exception:
+    pass
+print("self-update")
+' "$agy_json" 2>/dev/null || echo "self-update")"
+  fi
+  if [[ -z "$local_v" ]]; then
+    st="missing"
+  elif [[ "$latest_v" == "self-update" || "$latest_v" == "?" ]]; then
+    st="current"
+  else
+    cmp="$(compare_versions "$local_v" "$latest_v")"
+    [[ "$cmp" == "older" ]] && st="outdated" || st="current"
+  fi
+  printf "agy|Antigravity CLI (agy)|%s|%s|%s\n" "$st" "${local_v:--}" "$latest_v" >>"$report_file"
+
+  # 10. Visual Studio Code
+  local_v="$(app_bundle_version "$VSCODE_APP")"
+  local vsc_json
+  latest_v="?"
+  if vsc_json="$(vscode_latest_json 2>/dev/null)"; then
+    latest_v="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("name", "?"))' "$vsc_json" 2>/dev/null || echo "?")"
+  fi
+  if [[ -z "$local_v" ]]; then
+    st="missing"
+  elif [[ "$latest_v" == "?" ]]; then
+    st="current"
+  else
+    cmp="$(compare_versions "$local_v" "$latest_v")"
+    [[ "$cmp" == "older" ]] && st="outdated" || st="current"
+  fi
+  printf "vscode|Visual Studio Code|%s|%s|%s\n" "$st" "${local_v:--}" "$latest_v" >>"$report_file"
+
+  # 11. VS Code Extensions
+  local has_agy_ext=0 has_claude_ext=0
+  if [[ -d "$HOME/.vscode/extensions" ]]; then
+    ls -1 "$HOME/.vscode/extensions" 2>/dev/null | grep -qi '^google\.google-antigravity-' && has_agy_ext=1
+    ls -1 "$HOME/.vscode/extensions" 2>/dev/null | grep -qi '^anthropic\.claude-code-' && has_claude_ext=1
+  fi
+  if [[ "$has_agy_ext" -eq 1 && "$has_claude_ext" -eq 1 ]]; then
+    printf "vscode-extensions|VS Code AGY+Claude Exts|current|2/2|marketplace\n" >>"$report_file"
+  else
+    printf "vscode-extensions|VS Code AGY+Claude Exts|missing|%d/2|2/2\n" "$((has_agy_ext + has_claude_ext))" >>"$report_file"
+  fi
+
+  # 12. Orca
+  local_v="$(app_bundle_version "$ORCA_APP")"
+  latest_v="$(gh_latest_tag "stablyai/orca" 2>/dev/null || echo "?")"
+  if [[ -z "$local_v" ]]; then
+    st="missing"
+  elif [[ "$latest_v" == "?" ]]; then
+    st="current"
+  else
+    cmp="$(compare_versions "$local_v" "$latest_v")"
+    [[ "$cmp" == "older" ]] && st="outdated" || st="current"
+  fi
+  printf "orca|Orca (StablyAI)|%s|%s|%s\n" "$st" "${local_v:--}" "$latest_v" >>"$report_file"
+
+  # 13. KeepingYouAwake
+  local_v="$(app_bundle_version "$KYA_APP")"
+  latest_v="$(gh_latest_tag "newmarcel/KeepingYouAwake" 2>/dev/null || echo "?")"
+  if [[ -z "$local_v" ]]; then
+    st="missing"
+  elif [[ "$latest_v" == "?" ]]; then
+    st="current"
+  else
+    cmp="$(compare_versions "$local_v" "$latest_v")"
+    [[ "$cmp" == "older" ]] && st="outdated" || st="current"
+  fi
+  printf "keepingyouawake|KeepingYouAwake|%s|%s|%s\n" "$st" "${local_v:--}" "$latest_v" >>"$report_file"
+
+  # 14. BetterDisplay
+  local_v="$(app_bundle_version "$BETTERDISPLAY_APP")"
+  latest_v="$(gh_latest_tag "waydabber/BetterDisplay" 2>/dev/null || echo "?")"
+  if [[ -z "$local_v" ]]; then
+    st="missing"
+  elif [[ "$latest_v" == "?" ]]; then
+    st="current"
+  else
+    cmp="$(compare_versions "$local_v" "$latest_v")"
+    [[ "$cmp" == "older" ]] && st="outdated" || st="current"
+  fi
+  printf "betterdisplay|BetterDisplay|%s|%s|%s\n" "$st" "${local_v:--}" "$latest_v" >>"$report_file"
+}
+
+print_update_report() {
+  local report_file="$1"
+  python3 - "$report_file" <<'PYEOF'
+import sys
+
+badges = {
+    "current": "✓ Up to date",
+    "outdated": "↑ Update avail",
+    "missing": "○ Not installed",
+}
+
+print()
+print(f"{'COMPONENT':<26} {'STATUS':<17} {'INSTALLED':<14} {'LATEST':<18}")
+print(f"{'-'*26} {'-'*17} {'-'*14} {'-'*18}")
+with open(sys.argv[1], encoding="utf-8") as f:
+    for line in f:
+        line = line.rstrip("\n")
+        if not line:
+            continue
+        parts = line.split("|")
+        if len(parts) < 5:
+            continue
+        _, label, st, local_v, latest_v = parts[:5]
+        badge = badges.get(st, st)
+        print(f"{label:<26} {badge:<17} {local_v:<14} {latest_v:<18}")
+print()
+PYEOF
+}
+
+run_component() {
+  local comp="$1"
+  case "$comp" in
+    self)
+      ui_header "Updating cfarfan-mac-apps repo"
+      git -C "$SCRIPT_DIR" pull --ff-only
+      ui_ok "cfarfan-mac-apps repo updated."
+      ;;
+    gum)                 install_gum ;;
+    gh)                  install_gh ;;
+    oh-my-zsh)           install_oh_my_zsh ;;
+    zsh-autosuggestions) install_zsh_autosuggestions ;;
+    zsh-autocomplete)    install_zsh_autocomplete ;;
+    zsh-config)          configure_zsh_profile ;;
+    claude)              install_claude ;;
+    agy)                 install_agy ;;
+    vscode)              install_vscode ;;
+    vscode-extensions)   install_vscode_extensions ;;
+    orca)                install_orca ;;
+    keepingyouawake)     install_keepingyouawake ;;
+    betterdisplay)       install_betterdisplay ;;
+    github-setup)        setup_github ;;
+    *)
+      ui_warn "Unknown component: $comp"
+      ;;
+  esac
+}
+
+action_check_updates() {
+  local auto_offer="${1:-1}"
+  local report_file="$TMP_DIR/update_report.txt"
+
+  ui_header "Checking installed apps & upstream versions..."
+  collect_update_report "$report_file"
+  print_update_report "$report_file"
+
+  local outdated_list=""
+  local comp label st local_v latest_v
+  while IFS='|' read -r comp label st local_v latest_v; do
+    if [[ "$st" == "outdated" ]]; then
+      outdated_list="$outdated_list $comp"
+    fi
+  done <"$report_file"
+
+  if [[ -z "${outdated_list// /}" ]]; then
+    ui_ok "Everything installed is up to date!"
+    return 0
+  fi
+
+  ui_warn "Updates available for:$outdated_list"
+  if [[ "$auto_offer" -eq 1 ]] && ui_confirm "Update all outdated components now?"; then
+    for comp in $outdated_list; do
+      run_component "$comp"
+    done
+    ui_ok "All outdated components updated!"
+  fi
+}
+
+action_update_all() {
+  local report_file="$TMP_DIR/update_report.txt"
+  ui_header "Checking installed components for updates..."
+  collect_update_report "$report_file"
+  print_update_report "$report_file"
+
+  local comp label st local_v latest_v updated=0
+  while IFS='|' read -r comp label st local_v latest_v; do
+    if [[ "$st" == "outdated" ]]; then
+      run_component "$comp"
+      updated=$((updated + 1))
+    fi
+  done <"$report_file"
+
+  # Also refresh self-updating CLIs and VS Code extensions if installed
+  if command -v claude >/dev/null 2>&1; then
+    install_claude
+  fi
+  if command -v agy >/dev/null 2>&1; then
+    install_agy
+  fi
+  if [[ -x "$VSCODE_BIN/code" ]]; then
+    install_vscode_extensions
+  fi
+
+  if [[ "$updated" -eq 0 ]]; then
+    ui_ok "All versioned components were already up to date (CLIs & extensions refreshed)."
+  else
+    ui_ok "Updated $updated component(s)."
+  fi
+}
+
+action_install_all() {
+  local components="gum gh oh-my-zsh zsh-autosuggestions zsh-autocomplete zsh-config claude agy vscode vscode-extensions orca keepingyouawake betterdisplay"
+  local comp
+  for comp in $components; do
+    run_component "$comp"
+  done
+  ui_ok "Full Mac setup complete! Restart your terminal or run: exec zsh"
+}
+
+action_interactive_select() {
+  local choices
+  choices="$(gum choose --no-limit --height 18 \
+    --header "Select components to install or update (Space to toggle, Enter to confirm):" \
+    --selected="oh-my-zsh,zsh-autosuggestions,zsh-autocomplete,zsh-config,gh,claude,agy,vscode,vscode-extensions,orca,keepingyouawake,betterdisplay" \
+    "oh-my-zsh" \
+    "zsh-autosuggestions" \
+    "zsh-autocomplete" \
+    "zsh-config" \
+    "gh" \
+    "claude" \
+    "agy" \
+    "vscode" \
+    "vscode-extensions" \
+    "orca" \
+    "keepingyouawake" \
+    "betterdisplay" \
+    "github-setup" || true)"
+
+  if [[ -z "$choices" ]]; then
+    ui_info "Nothing selected."
+    return 0
+  fi
+
+  local item
+  while IFS= read -r item; do
+    [[ -n "$item" ]] && run_component "$item"
+  done <<<"$choices"
+
+  ui_ok "Selected tasks finished! Run 'exec zsh' if shell config changed."
+}
+
+interactive_menu() {
+  while true; do
+    ui_banner
+    local action
+    action="$(gum choose --header "What would you like to do?" \
+      "Install / Select Apps & Tools" \
+      "Check for Updates" \
+      "Update Everything Installed" \
+      "GitHub Setup (git, gh CLI, SSH key & repo)" \
+      "Install Everything (Fresh Mac)" \
+      "Exit" || echo "Exit")"
+
+    case "$action" in
+      "Install / Select Apps & Tools")
+        action_interactive_select
+        ;;
+      "Check for Updates")
+        action_check_updates 1
+        ;;
+      "Update Everything Installed")
+        action_update_all
+        ;;
+      "GitHub Setup (git, gh CLI, SSH key & repo)")
+        setup_github
+        ;;
+      "Install Everything (Fresh Mac)")
+        if ui_confirm "Install and configure all apps, zsh plugins, CLIs, and VS Code extensions?"; then
+          action_install_all
+          if ui_confirm "Run GitHub setup wizard next?"; then
+            setup_github
+          fi
+        fi
+        ;;
+      "Exit"|"")
+        ui_info "Bye!"
+        break
+        ;;
+    esac
+
+    printf "\n"
+    if ! ui_confirm "Return to main menu?"; then
+      break
+    fi
+  done
+}
+
+usage() {
+  cat <<EOF
+Usage: $SCRIPT_NAME [OPTIONS]
+
+Interactive macOS bootstrap, GitHub setup, and update checker powered by gum.
+
+Options:
+  (no args)        Launch interactive gum menu
+  --check          Check installed versions vs latest upstream releases
+  --update         Update all installed outdated apps, plugins, CLIs & extensions
+  --install-all    Install/configure all apps, zsh plugins, CLIs & extensions
+  --github         Run the GitHub setup wizard (git config, gh CLI, SSH key, repo)
+  -y, --yes        Skip confirmation prompts
+  -h, --help       Show this help message
+EOF
+}
+
+# ------------------------------------------------------------------------------
+# Main Entrypoint
+# ------------------------------------------------------------------------------
+main() {
+  local mode="menu"
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --check)       mode="check" ;;
+      --update)      mode="update" ;;
+      --install-all) mode="install-all" ;;
+      --github)      mode="github" ;;
+      -y|--yes)      AUTO_YES=1 ;;
+      -h|--help)     usage; exit 0 ;;
+      *)
+        ui_err "Unknown option: $1"
+        usage
+        exit 1
+        ;;
+    esac
+    shift
+  done
+
+  ensure_macos
+  ensure_xcode_clt
+
+  case "$mode" in
+    check)
+      refresh_gum_state
+      action_check_updates 0
+      ;;
+    update)
+      ensure_gum
+      action_update_all
+      ;;
+    install-all)
+      ensure_gum
+      action_install_all
+      ;;
+    github)
+      ensure_gum
+      setup_github
+      ;;
+    menu)
+      ensure_gum
+      interactive_menu
+      ;;
+  esac
+}
+
+main "$@"
