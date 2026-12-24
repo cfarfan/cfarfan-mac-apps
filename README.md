@@ -10,7 +10,7 @@ Safe to re-run as many times as you want on a fresh or existing Mac (Apple Silic
 - **Oh My Zsh** (`~/.oh-my-zsh`)
 - **`zsh-autosuggestions`** (`zsh-users/zsh-autosuggestions`)
 - **`zsh-autocomplete`** (`marlonrichert/zsh-autocomplete`)
-- **`~/.zshrc` managed block** (`# >>> cfarfan-mac-apps >>>` ... `# <<< cfarfan-mac-apps <<<`) for `PATH` (`~/.local/bin`, Android `platform-tools`, `/opt/podman/bin`, VS Code CLI) and Oh My Zsh plugins
+- **`~/.zshrc` managed block** (`# >>> cfarfan-mac-apps >>>` ... `# <<< cfarfan-mac-apps <<<`) for the Homebrew environment, `PATH` (`~/.local/bin`, Android `platform-tools`, `/opt/podman/bin`, VS Code CLI), and Oh My Zsh plugins
 
 ### Developer Toolchains & Containers
 - **Xcode (Full IDE)** — checks `/Applications/Xcode.app` vs latest stable release (`xcodereleases.com`), installs via `xcodes`/`mas` or opens Mac App Store, switches `xcode-select`, accepts license, and runs first-launch setup idempotently
@@ -20,7 +20,9 @@ Safe to re-run as many times as you want on a fresh or existing Mac (Apple Silic
 
 ### CLIs & GitHub Setup
 - **Charm `gum`** (`charmbracelet/gum`) — auto-bootstrapped into `~/.local/bin/gum`
+- **Homebrew (`brew`)** (`Homebrew/brew`) — official installer, Apple Silicon only (needs `sudo`); updates Homebrew itself, not the packages you install with it
 - **GitHub CLI (`gh`)** (`cli/cli`)
+- **tmux** (`tmux/tmux-builds`) — official prebuilt binary, installed to `~/.local/bin/tmux`
 - **Claude Code CLI (`claude`)**
 - **Google Antigravity CLI (`agy`)**
 - **GitHub Setup Wizard**: configures global `git` identity & defaults, installs/authenticates `gh`, generates & uploads an Ed25519 SSH key (checking if already registered on GitHub) with macOS Keychain support, and can publish this repository to GitHub
@@ -36,6 +38,11 @@ Safe to re-run as many times as you want on a fresh or existing Mac (Apple Silic
 - **WhatsApp Desktop** (`WhatsApp.app`)
 - **Gemini Desktop** (`Gemini.app`)
 - **Ghostty** (`Ghostty.app`) — terminal emulator
+- **Tailscale** (`Tailscale.app`) — official standalone `.pkg` (needs `sudo`); a Mac App Store install is left alone
+- **Proton VPN** (`ProtonVPN.app`)
+
+### macOS Settings
+- **Keyboard layout** — enables and selects U.S. International – PC (dead keys for accents), keeping the layouts already enabled; left alone on later runs once enabled
 
 ## Usage
 

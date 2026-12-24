@@ -29,6 +29,8 @@ CLAUDE_APP="/Applications/Claude.app"
 WHATSAPP_APP="/Applications/WhatsApp.app"
 GEMINI_APP="/Applications/Gemini.app"
 GHOSTTY_APP="/Applications/Ghostty.app"
+TAILSCALE_APP="/Applications/Tailscale.app"
+PROTONVPN_APP="/Applications/ProtonVPN.app"
 OMZ_DIR="${ZSH:-$HOME/.oh-my-zsh}"
 ZSH_CUSTOM_DIR="${ZSH_CUSTOM:-$OMZ_DIR/custom}"
 ZSHRC="$HOME/.zshrc"
@@ -41,6 +43,7 @@ if [[ "$ARCH" == "arm64" ]]; then
   VSCODE_OS="darwin-arm64"
   GUM_ARCH="Darwin_arm64"
   GH_ARCH="macOS_arm64"
+  TMUX_ARCH="macos-arm64"
   ORCA_ARCH="arm64"
   PODMAN_PKG_ARCH="arm64"
   PODMAN_DESKTOP_ARCH="arm64"
@@ -48,6 +51,7 @@ else
   VSCODE_OS="darwin"
   GUM_ARCH="Darwin_x86_64"
   GH_ARCH="macOS_amd64"
+  TMUX_ARCH="macos-x86_64"
   ORCA_ARCH="x64"
   PODMAN_PKG_ARCH="amd64"
   PODMAN_DESKTOP_ARCH="x64"
@@ -268,6 +272,10 @@ import re, sys
 def norm(v):
     v = v.strip().lstrip("v")
     parts = [int(x) for x in re.findall(r"\d+", v)]
+    # A lone trailing letter is a patch release (tmux: 3.8 < 3.8a < 3.8b)
+    m = re.fullmatch(r"\d+(?:\.\d+)*([a-z])", v)
+    if m:
+        parts.append(ord(m.group(1)) - ord("a") + 1)
     return parts or [0]
 a, b = norm(sys.argv[1]), norm(sys.argv[2])
 n = max(len(a), len(b))
@@ -454,9 +462,21 @@ gum_local_version() {
   fi
 }
 
+brew_local_version() {
+  if command -v brew >/dev/null 2>&1; then
+    brew --version 2>/dev/null | awk 'NR == 1 {print $2}' || true
+  fi
+}
+
 gh_local_version() {
   if command -v gh >/dev/null 2>&1; then
     gh --version 2>/dev/null | head -n 1 | awk '{print $3}' || true
+  fi
+}
+
+tmux_local_version() {
+  if command -v tmux >/dev/null 2>&1; then
+    tmux -V 2>/dev/null | awk '{print $2}' || true
   fi
 }
 
@@ -647,6 +667,37 @@ ensure_gum() {
 # ------------------------------------------------------------------------------
 # Idempotent Install / Update Functions
 # ------------------------------------------------------------------------------
+install_homebrew() {
+  ui_header "Homebrew (brew)"
+  local local_v latest_v
+  local_v="$(brew_local_version)"
+  latest_v="$(gh_latest_tag "Homebrew/brew" 2>/dev/null || echo "?")"
+  if is_up_to_date "$local_v" "$latest_v"; then
+    ui_skip "Homebrew already up to date (v$local_v)."
+    return 0
+  fi
+
+  if [[ -n "$local_v" ]]; then
+    ui_info "Updating Homebrew (v$local_v -> v$latest_v)..."
+    brew update
+    ui_ok "Homebrew updated (v$(brew_local_version))."
+    return 0
+  fi
+
+  if [[ "$ARCH" != "arm64" ]]; then
+    ui_warn "Homebrew's installer only supports Apple Silicon Macs — skipping."
+    return 0
+  fi
+
+  local installer="$TMP_DIR/install-homebrew.sh"
+  curl -fsSL "https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh" -o "$installer"
+  ui_info "Running official Homebrew installer (requires sudo)..."
+  # Non-interactive mode never asks for a password, so get sudo access first.
+  sudo -v
+  NONINTERACTIVE=1 /bin/bash "$installer"
+  ui_ok "Homebrew installed (v$(brew_local_version))."
+}
+
 install_gh() {
   ui_header "GitHub CLI (gh)"
   local local_v latest_v
@@ -675,6 +726,38 @@ install_gh() {
   cp "$gh_bin" "$LOCAL_BIN/gh"
   chmod +x "$LOCAL_BIN/gh"
   ui_ok "GitHub CLI ready: $("$LOCAL_BIN/gh" --version | head -n 1)"
+}
+
+install_tmux() {
+  ui_header "tmux"
+  local local_v latest_v
+  local_v="$(tmux_local_version)"
+  latest_v="$(gh_latest_tag "tmux/tmux-builds" 2>/dev/null || echo "?")"
+  if is_up_to_date "$local_v" "$latest_v"; then
+    ui_skip "tmux already up to date (v$local_v)."
+    return 0
+  fi
+
+  mkdir -p "$LOCAL_BIN"
+  local url
+  url="$(gh_asset_url "tmux/tmux-builds" "^tmux-.*-${TMUX_ARCH}\\.tar\\.gz$")"
+  local archive="$TMP_DIR/tmux.tar.gz"
+  local extract_dir="$TMP_DIR/tmux_extract"
+  rm -rf "$extract_dir" && mkdir -p "$extract_dir"
+  ui_info "Downloading tmux v$latest_v ($TMUX_ARCH)..."
+  curl -fsSL "$url" -o "$archive"
+  tar -xzf "$archive" -C "$extract_dir"
+  local tmux_bin
+  tmux_bin="$(find "$extract_dir" -type f -name tmux -perm -u+x | head -n 1)"
+  if [[ -z "$tmux_bin" ]]; then
+    ui_err "Could not find tmux binary in downloaded archive."
+    return 1
+  fi
+  # Swap the file with mv: overwriting it in place could crash a running tmux server.
+  cp "$tmux_bin" "$LOCAL_BIN/tmux.new"
+  chmod +x "$LOCAL_BIN/tmux.new"
+  mv -f "$LOCAL_BIN/tmux.new" "$LOCAL_BIN/tmux"
+  ui_ok "tmux ready: $("$LOCAL_BIN/tmux" -V)"
 }
 
 install_oh_my_zsh() {
@@ -753,7 +836,8 @@ end_marker = "# <<< cfarfan-mac-apps <<<"
 
 managed_block = "\n".join([
     start_marker,
-    "# Managed PATH entries (claude, agy, gum, gh, adb, podman, code)",
+    "# Homebrew environment, then managed PATH entries, which take precedence over it",
+    '[[ -x /opt/homebrew/bin/brew ]] && eval "$(/opt/homebrew/bin/brew shellenv)"',
     'export PATH="$HOME/.local/bin:$HOME/.local/share/android/platform-tools:/opt/podman/bin:/Applications/Visual Studio Code.app/Contents/Resources/app/bin:$PATH"',
     end_marker,
 ]) + "\n"
@@ -1130,6 +1214,70 @@ install_ghostty() {
   install_cask_app "Ghostty" "ghostty" "Ghostty.app" "$GHOSTTY_APP"
 }
 
+keyboard_layout_enabled() {
+  local sources
+  sources="$(defaults read com.apple.HIToolbox AppleEnabledInputSources 2>/dev/null || true)"
+  [[ "$sources" == *'"USInternational-PC"'* ]]
+}
+
+# Enables and selects "U.S. International – PC", keeping the layouts already enabled.
+# Once enabled it is left alone, so switching to another layout is not undone on re-runs.
+configure_keyboard() {
+  ui_header "Keyboard Layout (U.S. International – PC)"
+  if [[ "$FORCE" -eq 0 ]] && keyboard_layout_enabled; then
+    ui_skip "U.S. International – PC is already enabled."
+    return 0
+  fi
+
+  local swift_file="$TMP_DIR/keyboard.swift"
+  cat >"$swift_file" <<'SWIFTEOF'
+import Carbon
+let filter = [kTISPropertyInputSourceID as String: "com.apple.keylayout.USInternational-PC"] as CFDictionary
+guard let list = TISCreateInputSourceList(filter, true)?.takeRetainedValue() as? [TISInputSource],
+      let layout = list.first,
+      TISEnableInputSource(layout) == noErr,
+      TISSelectInputSource(layout) == noErr
+else { exit(1) }
+SWIFTEOF
+  if ! swift "$swift_file"; then
+    ui_err "Could not enable the layout. Add it in System Settings > Keyboard > Input Sources."
+    return 1
+  fi
+  ui_ok "U.S. International – PC enabled and selected (other layouts kept)."
+}
+
+install_protonvpn() {
+  install_cask_app "Proton VPN" "protonvpn" "ProtonVPN.app" "$PROTONVPN_APP"
+}
+
+# Tailscale ships as a .pkg (it includes a system extension), so install_cask_app does not apply.
+install_tailscale() {
+  ui_header "Tailscale"
+  if [[ -d "$TAILSCALE_APP/Contents/_MASReceipt" ]]; then
+    ui_skip "Tailscale was installed from the Mac App Store, which keeps it updated."
+    return 0
+  fi
+
+  local local_v latest_v
+  local_v="$(app_bundle_version "$TAILSCALE_APP")"
+  latest_v="$(cask_version "tailscale-app" 2>/dev/null || echo "?")"
+  if is_up_to_date "$local_v" "$latest_v"; then
+    ui_skip "Tailscale already up to date (v$local_v)."
+    return 0
+  fi
+
+  local url sha
+  url="$(cask_url "tailscale-app")"
+  sha="$(cask_sha256 "tailscale-app")"
+  local pkg="$TMP_DIR/tailscale.pkg"
+  ui_info "Downloading Tailscale v$latest_v..."
+  curl -fsSL "$url" -o "$pkg"
+  verify_sha256 "$pkg" "$sha"
+  ui_info "Installing Tailscale package (requires sudo)..."
+  sudo installer -pkg "$pkg" -target /
+  ui_ok "Tailscale installed (v$(app_bundle_version "$TAILSCALE_APP"))."
+}
+
 # ------------------------------------------------------------------------------
 # GitHub Setup Wizard (Idempotent)
 # ------------------------------------------------------------------------------
@@ -1469,6 +1617,64 @@ collect_update_report() {
     st="outdated"
   fi
   printf "ghostty|Ghostty (terminal)|%s|%s|%s\n" "$st" "${local_v:--}" "$latest_v" >>"$report_file"
+
+  # 22. tmux
+  local_v="$(tmux_local_version)"
+  latest_v="$(gh_latest_tag "tmux/tmux-builds" 2>/dev/null || echo "?")"
+  if [[ -z "$local_v" ]]; then
+    st="missing"
+  elif is_up_to_date "$local_v" "$latest_v"; then
+    st="current"
+  else
+    st="outdated"
+  fi
+  printf "tmux|tmux|%s|%s|%s\n" "$st" "${local_v:--}" "$latest_v" >>"$report_file"
+
+  # 23. Homebrew
+  local_v="$(brew_local_version)"
+  latest_v="$(gh_latest_tag "Homebrew/brew" 2>/dev/null || echo "?")"
+  if [[ -z "$local_v" ]]; then
+    st="missing"
+  elif is_up_to_date "$local_v" "$latest_v"; then
+    st="current"
+  else
+    st="outdated"
+  fi
+  printf "homebrew|Homebrew (brew)|%s|%s|%s\n" "$st" "${local_v:--}" "$latest_v" >>"$report_file"
+
+  # 24. Tailscale
+  local_v="$(app_bundle_version "$TAILSCALE_APP")"
+  latest_v="$(cask_version "tailscale-app" 2>/dev/null || echo "?")"
+  if [[ -d "$TAILSCALE_APP/Contents/_MASReceipt" ]]; then
+    st="current"
+    latest_v="App Store"
+  elif [[ -z "$local_v" ]]; then
+    st="missing"
+  elif is_up_to_date "$local_v" "$latest_v"; then
+    st="current"
+  else
+    st="outdated"
+  fi
+  printf "tailscale|Tailscale|%s|%s|%s\n" "$st" "${local_v:--}" "$latest_v" >>"$report_file"
+
+  # 25. Proton VPN
+  local_v="$(app_bundle_version "$PROTONVPN_APP")"
+  latest_v="$(cask_version "protonvpn" 2>/dev/null || echo "?")"
+  if [[ -z "$local_v" ]]; then
+    st="missing"
+  elif is_up_to_date "$local_v" "$latest_v"; then
+    st="current"
+  else
+    st="outdated"
+  fi
+  printf "protonvpn|Proton VPN|%s|%s|%s\n" "$st" "${local_v:--}" "$latest_v" >>"$report_file"
+
+  # 26. Keyboard layout
+  if keyboard_layout_enabled; then
+    printf "keyboard|Keyboard (US Intl – PC)|current|configured|configured\n" >>"$report_file"
+  else
+    printf "keyboard|Keyboard (US Intl – PC)|missing|-|configured\n" >>"$report_file"
+  fi
 }
 
 print_update_report() {
@@ -1510,6 +1716,7 @@ run_component() {
       ui_ok "cfarfan-mac-apps repo updated."
       ;;
     gum)                 install_gum ;;
+    homebrew)            install_homebrew ;;
     gh)                  install_gh ;;
     oh-my-zsh)           install_oh_my_zsh ;;
     zsh-autosuggestions) install_zsh_autosuggestions ;;
@@ -1529,6 +1736,10 @@ run_component() {
     whatsapp)            install_whatsapp ;;
     gemini-desktop)      install_gemini_desktop ;;
     ghostty)             install_ghostty ;;
+    tmux)                install_tmux ;;
+    tailscale)           install_tailscale ;;
+    protonvpn)           install_protonvpn ;;
+    keyboard)            configure_keyboard ;;
     github-setup)        setup_github ;;
     *)
       ui_warn "Unknown component: $comp"
@@ -1634,7 +1845,7 @@ action_update_all() {
 }
 
 action_install_all() {
-  local components="gum gh oh-my-zsh zsh-autosuggestions zsh-autocomplete zsh-config claude agy vscode vscode-extensions xcode adb podman podman-desktop orca keepingyouawake claude-desktop whatsapp gemini-desktop ghostty"
+  local components="gum homebrew gh oh-my-zsh zsh-autosuggestions zsh-autocomplete zsh-config claude agy vscode vscode-extensions xcode adb podman podman-desktop orca keepingyouawake claude-desktop whatsapp gemini-desktop ghostty tmux tailscale protonvpn keyboard"
   local comp
   for comp in $components; do
     run_step "$comp" 0
@@ -1644,13 +1855,14 @@ action_install_all() {
 
 action_interactive_select() {
   local choices
-  choices="$(gum choose --no-limit --height 24 \
+  choices="$(gum choose --no-limit --height 28 \
     --header "Select components to install or sync (Space to toggle, Enter to confirm):" \
-    --selected="oh-my-zsh,zsh-autosuggestions,zsh-autocomplete,zsh-config,gh,claude,agy,vscode,vscode-extensions,xcode,adb,podman,podman-desktop,orca,keepingyouawake,claude-desktop,whatsapp,gemini-desktop,ghostty" \
+    --selected="oh-my-zsh,zsh-autosuggestions,zsh-autocomplete,zsh-config,homebrew,gh,claude,agy,vscode,vscode-extensions,xcode,adb,podman,podman-desktop,orca,keepingyouawake,claude-desktop,whatsapp,gemini-desktop,ghostty,tmux,tailscale,protonvpn,keyboard" \
     "oh-my-zsh" \
     "zsh-autosuggestions" \
     "zsh-autocomplete" \
     "zsh-config" \
+    "homebrew" \
     "gh" \
     "claude" \
     "agy" \
@@ -1666,6 +1878,10 @@ action_interactive_select() {
     "whatsapp" \
     "gemini-desktop" \
     "ghostty" \
+    "tmux" \
+    "tailscale" \
+    "protonvpn" \
+    "keyboard" \
     "github-setup" || true)"
 
   if [[ -z "$choices" ]]; then
